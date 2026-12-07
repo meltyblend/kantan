@@ -1,5 +1,8 @@
 # kantan
 
+<img width="286" height="98" alt="image" src="https://github.com/user-attachments/assets/786d7334-078c-4b87-837a-0f741a8bc135" />
+
+
 **Kantan** is a local-first **Computer-Use Agent (CUA)** that you run from your terminal. You give it a single plain-language task (like *"Organize the text files in my folder"* or *"Open a site and summarize what's on the page"*), and it looks at your workspace, browser, or screen, asks a Vision-Language Model (VLM) what step to take next, checks that step against hard-coded safety rules, executes it, and keeps track of progress until the job is done.
 
 This repository currently implements **v0.1: the Thin CLI** — a lean, runnable, Windows-first starting point built on the full architecture in [proj_specs/project_specification_architecture.md](proj_specs/project_specification_architecture.md).
