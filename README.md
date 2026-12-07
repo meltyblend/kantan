@@ -52,6 +52,7 @@ When you run `kantan run "<your goal>"`, the agent runs a repeating loop until t
 | Path | What It Does |
 | --- | --- |
 | [`proj_specs/`](proj_specs/) | Contains [`project_specification_architecture.md`](proj_specs/project_specification_architecture.md), the long-term product and architecture blueprint (full daemon, mobile companion, eval suite, etc.). |
+| [`scripts/`](scripts/) | Helper scripts including [`install-cli.ps1`](scripts/install-cli.ps1) to install the global `kantan` terminal command. |
 | [`src/kantan/`](src/kantan/) | The main Python package containing all source code for the thin CLI agent. |
 | [`tests/`](tests/) | Automated unit and property tests (all run locally without needing a live VLM server or moving your real mouse). |
 | [`pyproject.toml`](pyproject.toml) | Package definition, Python `>=3.12` requirement, dependencies, `kantan` CLI entrypoint, and `pytest`/`ruff` settings. |
@@ -63,8 +64,10 @@ When you run `kantan run "<your goal>"`, the agent runs a repeating loop until t
 
 | File / Folder | What It Does |
 | --- | --- |
-| [`cli.py`](src/kantan/cli.py) | The terminal user interface (`kantan run`, `kantan doctor`, `kantan history`, `kantan clean`). |
-| [`config.py`](src/kantan/config.py) | Loads settings from `.env` and `KANTAN_*` environment variables (`KantanConfig`). |
+| [`cli.py`](src/kantan/cli.py) | The terminal entrypoint (`kantan` interactive mode plus `run`, `doctor`, `history`, `clean`). |
+| [`repl.py`](src/kantan/repl.py) | Interactive `kantan>` shell, startup banner, and slash commands (`/help`, `/logo`, `/doctor`, `/mode`, `/exit`, etc.). |
+| [`banner.py`](src/kantan/banner.py) | Built-in default Braille logo, `~/.kantan/logo.txt` persistence, and adaptive any-size banner layout. |
+| [`config.py`](src/kantan/config.py) | Loads settings from `~/.kantan/.env`, `.env`, and `KANTAN_*` environment variables (`KantanConfig`). |
 | [`types.py`](src/kantan/types.py) | Shared data models and enums (`ActionType`, `SecurityTier`, `ProposedAction`, `ScreenshotRef`, `ActionResult`). |
 | [`agent/`](src/kantan/agent/) | **The brain loop:** [`engine.py`](src/kantan/agent/engine.py) runs the `perceive -> think -> gate -> act -> verify -> shift change` loop; [`state.py`](src/kantan/agent/state.py) tracks current shift tokens/history; [`loop_detector.py`](src/kantan/agent/loop_detector.py) detects stuck loops. |
 | [`execution/`](src/kantan/execution/) | **The hands:** [`router.py`](src/kantan/execution/router.py) dispatches approved actions structured-first (Local -> Browser -> OS GUI); [`local_tools.py`](src/kantan/execution/local_tools.py) handles file reading/writing/listing and shell commands. |
@@ -84,12 +87,21 @@ When you run `kantan run "<your goal>"`, the agent runs a repeating loop until t
 | [`test_ledger.py`](tests/test_ledger.py) | Verifies SQLite `PRAGMA synchronous = FULL`, task/milestone/step logging, shift summaries, and zero image blobs stored in SQLite. |
 | [`test_capture.py`](tests/test_capture.py) | Verifies image downscaling, black-frame detection, rolling temp file limits, and stale directory cleanup. |
 | [`test_engine.py`](tests/test_engine.py) | End-to-end test of `AgentEngine` with mocked OS/VLM/approval handlers verifying Tier 1, Tier 2, Tier 3, shift changes, and full cleanup. |
+| [`test_banner.py`](tests/test_banner.py) | Tests small, medium, wide anime-style, and oversized ASCII/Unicode logos, Rich markup safety, and persistence. |
+| [`test_repl.py`](tests/test_repl.py) | Unit and CLI tests for the `kantan>` interactive prompt, `/logo` commands, and `--logo` / `--no-logo` flags. |
 
 ---
 
 ## Getting Started
 
-### 1. Create the virtual environment and install dependencies
+### 1. Install the global `kantan` command
+
+```powershell
+# Creates .venv (if needed), installs kantan, and adds a global `kantan` shim to %USERPROFILE%\.local\bin
+powershell -ExecutionPolicy Bypass -File .\scripts\install-cli.ps1
+```
+
+Or if you prefer setting up the dev environment manually:
 
 ```powershell
 python -m venv .venv
@@ -104,10 +116,11 @@ python -m venv .venv
 
 ### 2. Configure your VLM endpoint
 
-Copy `.env.example` to `.env`:
+Copy `.env.example` to `~/.kantan/.env` (for global access from any directory) or `.env` in your working folder:
 
 ```powershell
-Copy-Item .env.example .env
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.kantan" | Out-Null
+Copy-Item .env.example "$env:USERPROFILE\.kantan\.env"
 ```
 
 Edit `.env` to point at your VLM server (for example `llama-server`, Ollama, LM Studio, or an OpenAI-compatible API):
@@ -120,24 +133,57 @@ Edit `.env` to point at your VLM server (for example `llama-server`, Ollama, LM 
 | `KANTAN_MAX_IMAGE_EDGE` | `840` | Max pixel edge for downscaled VLM screenshots |
 | `KANTAN_JPEG_QUALITY` | `75` | JPEG compression quality for ephemeral frames |
 | `KANTAN_DATA_DIR` | `.kantan` | Directory for `ledger.db`, temp screenshots, and browser profile |
+| `KANTAN_SHOW_LOGO` | `true` | Show the ASCII/Unicode startup logo banner (`--no-logo` to disable) |
+| `KANTAN_LOGO_PATH` | *(unset)* | Optional path to a custom logo file (overrides `~/.kantan/logo.txt`) |
 
-### 3. CLI Commands
+### 3. Interactive CLI & Custom Startup Logo
+
+Just type `kantan` from any terminal to launch the interactive CLI session:
+
+```powershell
+kantan
+```
+
+You can also pass `--logo path\to\art.txt` or `--no-logo` when starting `kantan`. By default, Kantan renders its built-in Braille art logo, or any custom art you save to `~/.kantan/logo.txt` (automatically switching between side-by-side and stacked layouts to fit any logo size).
+
+Inside the `kantan>` prompt, type any plain-language task directly, or use built-in slash commands:
+
+| Slash Command | What It Does |
+| --- | --- |
+| `/help` | Show available commands |
+| `/logo` | Show active logo dimensions and source |
+| `/logo set <file>` | Save any ASCII/Unicode art file to `~/.kantan/logo.txt` |
+| `/logo paste` | Paste multi-line art directly in the terminal (`END` to save) |
+| `/logo reset` | Restore the built-in default logo |
+| `/logo off` / `/logo on` | Hide or show the startup logo |
+| `/doctor` | Run environment, capture, Playwright, and VLM diagnostics |
+| `/history [limit]` | Show recent tasks from the SQLite Task Ledger |
+| `/mode [auto\|desktop\|browser]` | View or switch execution mode |
+| `/model [name]` | View or switch VLM model |
+| `/url [base_url]` | View or switch VLM base URL |
+| `/workspace [path]` | View or switch approved workspace directory |
+| `/dry-run [on\|off]` | Toggle or set dry-run mode |
+| `/clean` | Sweep leftover temporary screenshot directories |
+| `/clear` | Clear the terminal screen |
+| `/exit`, `/quit` | Exit the interactive CLI |
+
+You can also run one-shot subcommands directly:
 
 ```powershell
 # Check Python, monitors, screen capture, Playwright, and VLM server connectivity
-.\.venv\Scripts\kantan.exe doctor
+kantan doctor
 
 # Preview what the agent plans and how PolicyGate classifies actions without executing them
-.\.venv\Scripts\kantan.exe run "List the files in this folder" --dry-run
+kantan run "List the files in this folder" --dry-run
 
 # Run a real task (modes: auto, desktop, or browser)
-.\.venv\Scripts\kantan.exe run "Summarize README.md and save notes to summary.txt" --mode auto
+kantan run "Summarize README.md and save notes to summary.txt" --mode auto
 
 # View past tasks from the SQLite Task Ledger
-.\.venv\Scripts\kantan.exe history
+kantan history
 
 # Remove any leftover temporary screenshot directories
-.\.venv\Scripts\kantan.exe clean
+kantan clean
 ```
 
 ### 4. Run Tests & Linter

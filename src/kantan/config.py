@@ -3,7 +3,12 @@
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    DotEnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 
 class KantanConfig(BaseSettings):
@@ -11,9 +16,32 @@ class KantanConfig(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="KANTAN_",
-        env_file=".env",
         extra="ignore",
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Safely load readable ~/.kantan/.env and ./.env without failing on restricted dirs."""
+        readable_env_files: list[Path] = []
+        for candidate in (Path.home() / ".kantan" / ".env", Path(".env")):
+            try:
+                if candidate.is_file():
+                    readable_env_files.append(candidate)
+            except OSError:
+                continue
+        return (
+            init_settings,
+            env_settings,
+            DotEnvSettingsSource(settings_cls, env_file=readable_env_files or None),
+            file_secret_settings,
+        )
 
     base_url: str = "http://127.0.0.1:8080/v1"
     model: str = "local-vlm"
@@ -28,6 +56,8 @@ class KantanConfig(BaseSettings):
     shift_token_limit: int = 24000
     shift_reset_ratio: float = 0.70
     headless_browser: bool = False
+    logo_path: Path | None = None
+    show_logo: bool = True
 
     @property
     def ledger_db_path(self) -> Path:

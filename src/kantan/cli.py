@@ -19,41 +19,36 @@ from kantan.inference.client import OpenAICompatibleVLMClient
 from kantan.ledger.store import TaskLedger
 from kantan.os_adapter import get_os_adapter
 from kantan.perception.capture import TempScreenshotBuffer
+from kantan.repl import KantanShell
 from kantan.types import ExecutionMode
 
 app = typer.Typer(
     name="kantan",
     help="Local-first Computer-Use Agent thin CLI.",
-    no_args_is_help=True,
 )
 console = Console()
 
 
-@app.command()
-def run(
-    goal: Annotated[str, typer.Argument(help="Plain-language task goal for the agent.")],
-    base_url: Annotated[
-        str | None, typer.Option("--base-url", help="OpenAI-compatible VLM base URL.")
-    ] = None,
-    model: Annotated[str | None, typer.Option("--model", help="VLM model name.")] = None,
-    api_key: Annotated[str | None, typer.Option("--api-key", help="API key if required.")] = None,
-    workspace: Annotated[
-        Path | None, typer.Option("--workspace", help="Approved local workspace path.")
-    ] = None,
-    mode: Annotated[
-        ExecutionMode, typer.Option("--mode", help="Execution mode: auto, desktop, or browser.")
-    ] = ExecutionMode.AUTO,
-    max_steps: Annotated[
-        int | None, typer.Option("--max-steps", min=1, help="Maximum steps per run.")
-    ] = None,
-    headless: Annotated[
-        bool | None, typer.Option("--headless", help="Run managed Chromium headless.")
-    ] = None,
-    dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Plan and policy-gate without executing actions.")
-    ] = False,
-) -> None:
-    """Execute one plain-language computer-use task."""
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows so Braille/Unicode art renders cleanly."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _build_config(
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    workspace: Path | None = None,
+    max_steps: int | None = None,
+    headless: bool | None = None,
+    logo_path: Path | None = None,
+    no_logo: bool = False,
+) -> KantanConfig:
     cfg = KantanConfig()
     if base_url is not None:
         cfg.base_url = base_url
@@ -67,7 +62,19 @@ def run(
         cfg.max_steps = max_steps
     if headless is not None:
         cfg.headless_browser = headless
+    if logo_path is not None:
+        cfg.logo_path = logo_path
+    if no_logo:
+        cfg.show_logo = False
+    return cfg
 
+
+def _execute_task(
+    cfg: KantanConfig,
+    goal: str,
+    mode: ExecutionMode,
+    dry_run: bool,
+) -> None:
     os_adapter = get_os_adapter()
     vlm_client = OpenAICompatibleVLMClient(
         base_url=cfg.base_url,
@@ -98,17 +105,7 @@ def run(
         vlm_client.close()
 
 
-@app.command()
-def doctor(
-    base_url: Annotated[
-        str | None, typer.Option("--base-url", help="Override VLM base URL for health check.")
-    ] = None,
-) -> None:
-    """Check local runtime, monitors, capture health, Playwright, and VLM server status."""
-    cfg = KantanConfig()
-    if base_url is not None:
-        cfg.base_url = base_url
-
+def _run_doctor(cfg: KantanConfig) -> None:
     table = Table(title=f"Kantan Doctor (v{__version__})")
     table.add_column("Check", style="bold cyan")
     table.add_column("Status")
@@ -214,12 +211,7 @@ def doctor(
     console.print(table)
 
 
-@app.command()
-def history(
-    limit: Annotated[int, typer.Option("--limit", min=1, help="Number of recent tasks.")] = 10,
-) -> None:
-    """Display recent tasks recorded in the SQLite Task Ledger."""
-    cfg = KantanConfig()
+def _show_history(cfg: KantanConfig, limit: int) -> None:
     ledger = TaskLedger(cfg.ledger_db_path)
     tasks = ledger.list_tasks(limit=limit)
     if not tasks:
@@ -246,9 +238,142 @@ def history(
     console.print(table)
 
 
+def _run_clean(cfg: KantanConfig) -> None:
+    removed = TempScreenshotBuffer.sweep_stale_dirs(cfg.temp_shots_root)
+    console.print(f"Removed {removed} stale temporary screenshot directory(ies).")
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"kantan {__version__}")
+        raise typer.Exit()
+
+
+@app.callback(invoke_without_command=True)
+def main(
+    ctx: typer.Context,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="OpenAI-compatible VLM base URL.")
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", help="VLM model name.")] = None,
+    api_key: Annotated[str | None, typer.Option("--api-key", help="API key if required.")] = None,
+    workspace: Annotated[
+        Path | None, typer.Option("--workspace", help="Approved local workspace path.")
+    ] = None,
+    mode: Annotated[
+        ExecutionMode, typer.Option("--mode", help="Execution mode: auto, desktop, or browser.")
+    ] = ExecutionMode.AUTO,
+    max_steps: Annotated[
+        int | None, typer.Option("--max-steps", min=1, help="Maximum steps per run.")
+    ] = None,
+    headless: Annotated[
+        bool | None, typer.Option("--headless", help="Run managed Chromium headless.")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Plan and policy-gate without executing actions.")
+    ] = False,
+    logo: Annotated[
+        Path | None, typer.Option("--logo", help="Path to a custom ASCII/Unicode logo file.")
+    ] = None,
+    no_logo: Annotated[
+        bool, typer.Option("--no-logo", help="Disable the startup logo banner.")
+    ] = False,
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-v",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show Kantan version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Launch the interactive Kantan CLI when called without a subcommand."""
+    _ensure_utf8_stdio()
+    if ctx.invoked_subcommand is not None:
+        return
+    cfg = _build_config(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        workspace=workspace,
+        max_steps=max_steps,
+        headless=headless,
+        logo_path=logo,
+        no_logo=no_logo,
+    )
+    shell = KantanShell(
+        config=cfg,
+        run_task_fn=_execute_task,
+        doctor_fn=_run_doctor,
+        history_fn=_show_history,
+        clean_fn=_run_clean,
+        mode=mode,
+        dry_run=dry_run,
+        console=console,
+    )
+    shell.run_interactive()
+
+
+@app.command()
+def run(
+    goal: Annotated[str, typer.Argument(help="Plain-language task goal for the agent.")],
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="OpenAI-compatible VLM base URL.")
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", help="VLM model name.")] = None,
+    api_key: Annotated[str | None, typer.Option("--api-key", help="API key if required.")] = None,
+    workspace: Annotated[
+        Path | None, typer.Option("--workspace", help="Approved local workspace path.")
+    ] = None,
+    mode: Annotated[
+        ExecutionMode, typer.Option("--mode", help="Execution mode: auto, desktop, or browser.")
+    ] = ExecutionMode.AUTO,
+    max_steps: Annotated[
+        int | None, typer.Option("--max-steps", min=1, help="Maximum steps per run.")
+    ] = None,
+    headless: Annotated[
+        bool | None, typer.Option("--headless", help="Run managed Chromium headless.")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Plan and policy-gate without executing actions.")
+    ] = False,
+) -> None:
+    """Execute one plain-language computer-use task."""
+    cfg = _build_config(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        workspace=workspace,
+        max_steps=max_steps,
+        headless=headless,
+    )
+    _execute_task(cfg=cfg, goal=goal, mode=mode, dry_run=dry_run)
+
+
+@app.command()
+def doctor(
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Override VLM base URL for health check.")
+    ] = None,
+) -> None:
+    """Check local runtime, monitors, capture health, Playwright, and VLM server status."""
+    cfg = _build_config(base_url=base_url)
+    _run_doctor(cfg)
+
+
+@app.command()
+def history(
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Number of recent tasks.")] = 10,
+) -> None:
+    """Display recent tasks recorded in the SQLite Task Ledger."""
+    cfg = _build_config()
+    _show_history(cfg, limit=limit)
+
+
 @app.command()
 def clean() -> None:
     """Sweep leftover temporary screenshot directories."""
-    cfg = KantanConfig()
-    removed = TempScreenshotBuffer.sweep_stale_dirs(cfg.temp_shots_root)
-    console.print(f"Removed {removed} stale temporary screenshot directory(ies).")
+    cfg = _build_config()
+    _run_clean(cfg)
