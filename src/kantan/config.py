@@ -1,0 +1,40 @@
+"""Configuration settings for Kantan CLI."""
+
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class KantanConfig(BaseSettings):
+    """Runtime configuration loaded from environment variables and `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="KANTAN_",
+        env_file=".env",
+        extra="ignore",
+    )
+
+    base_url: str = "http://127.0.0.1:8080/v1"
+    model: str = "local-vlm"
+    api_key: str = "not-needed"
+    timeout_seconds: float = 60.0
+    max_image_edge: int = 840
+    jpeg_quality: int = 75
+    max_temp_shots: int = 6
+    data_dir: Path = Field(default_factory=lambda: Path(".kantan"))
+    workspace_dir: Path = Field(default_factory=Path.cwd)
+    max_steps: int = 30
+    shift_token_limit: int = 24000
+    shift_reset_ratio: float = 0.70
+    headless_browser: bool = False
+
+    @property
+    def ledger_db_path(self) -> Path:
+        """Return the path to the SQLite Task Ledger database."""
+        return self.data_dir / "ledger.db"
+
+    @property
+    def temp_shots_root(self) -> Path:
+        """Return the root directory for rolling ephemeral screenshots."""
+        return self.data_dir / "tmp_shots"
