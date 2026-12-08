@@ -220,7 +220,11 @@ class AgentEngine:
 
                     # 2. Think (Single Local/Remote VLM)
                     messages = self._build_messages(state, wrapped_obs, jpeg_bytes)
-                    action, telemetry = self.vlm_client.propose_action(messages)
+                    with self.console.status(
+                        f"[dim]Step {state.step_index}: thinking ({self.config.model})...[/dim]",
+                        spinner="dots",
+                    ):
+                        action, telemetry = self.vlm_client.propose_action(messages)
                     tokens_used = telemetry.prompt_tokens + telemetry.completion_tokens
                     if tokens_used <= 0:
                         tokens_used = len(wrapped_obs) // 4 + 1200

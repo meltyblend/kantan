@@ -172,3 +172,16 @@ def test_engine_tiers_shift_change_and_teardown(tmp_path: Path) -> None:
     # Verify all temporary screenshots were cleaned up
     leftover = list(cfg.temp_shots_root.glob("**/*.jpg"))
     assert leftover == []
+
+
+def test_local_tools_run_command_handles_non_utf8_bytes(tmp_path: Path) -> None:
+    import sys
+
+    from kantan.execution.local_tools import LocalTools
+
+    tools = LocalTools(tmp_path)
+    cmd = f'"{sys.executable}" -c "import sys; sys.stdout.buffer.write(b\'ok-\\x82-done\')"'
+    res = tools.run_command(cmd)
+    assert res.ok is True
+    assert "ok-" in res.output
+    assert "-done" in res.output

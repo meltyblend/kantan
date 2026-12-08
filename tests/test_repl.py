@@ -36,12 +36,20 @@ def _make_shell(
     def _clean(c: KantanConfig) -> None:
         calls["clean"].append(c.temp_shots_root)
 
+    def _bestfit(c: KantanConfig, arg: str) -> None:
+        calls.setdefault("bestfit", []).append((c.model, arg))
+
+    def _cleanup() -> None:
+        calls.setdefault("cleanup", []).append(True)
+
     return KantanShell(
         config=cfg,
         run_task_fn=_run,
         doctor_fn=_doctor,
         history_fn=_history,
         clean_fn=_clean,
+        bestfit_fn=_bestfit,
+        cleanup_fn=_cleanup,
         console=Console(record=True, width=100),
         user_logo_file=tmp_path / "logo.txt",
     )
@@ -62,6 +70,15 @@ def test_shell_slash_commands_and_task_dispatch(tmp_path: Path) -> None:
 
     assert shell.handle_line("/clean") is True
     assert len(calls["clean"]) == 1
+
+    assert shell.handle_line("/bestfit") is True
+    assert shell.handle_line("/bestfit search qwen2.5") is True
+    assert shell.handle_line("/bestfit local") is True
+    assert calls["bestfit"] == [
+        (shell.config.model, ""),
+        (shell.config.model, "search qwen2.5"),
+        (shell.config.model, "local"),
+    ]
 
     assert shell.handle_line("/mode desktop") is True
     assert shell.mode == ExecutionMode.DESKTOP
@@ -93,6 +110,7 @@ def test_shell_slash_commands_and_task_dispatch(tmp_path: Path) -> None:
 
     assert shell.handle_line("/exit") is False
     assert shell.handle_line("/quit") is False
+    assert len(calls["cleanup"]) == 2
 
 
 def test_shell_logo_commands_set_off_on_reset_and_paste(
@@ -172,13 +190,17 @@ def test_slash_command_completer() -> None:
     all_items = list(completer.get_completions(Document("/"), event))
     names = [c.text for c in all_items]
     assert "/help" in names
+    assert "/bestfit" in names
     assert "/logo" in names
     assert "/doctor" in names
     assert "/exit" in names
     assert all(c.display_meta_text for c in all_items)
 
+    bf_subs = [c.text for c in completer.get_completions(Document("/bestfit "), event)]
+    assert bf_subs == ["search", "local", "hardware"]
+
     lo_items = [c.text for c in completer.get_completions(Document("/lo"), event)]
-    assert lo_items == ["/logo"]
+    assert lo_items == ["/load", "/logo"]
 
     logo_subs = [c.text for c in completer.get_completions(Document("/logo "), event)]
     assert logo_subs == ["set", "paste", "reset", "off", "on"]

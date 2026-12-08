@@ -46,6 +46,13 @@ class ExecutionRouter:
         # 1. Local file & CLI tools
         if atype == ActionType.READ_FILE:
             return self.local_tools.read_file(str(args.get("path", "")))
+        if atype == ActionType.EDIT_FILE:
+            return self.local_tools.edit_file(
+                path="" if args.get("path") is None else str(args.get("path")),
+                old_text="" if args.get("old_text") is None else str(args.get("old_text")),
+                new_text="" if args.get("new_text") is None else str(args.get("new_text")),
+                replace_all=bool(args.get("replace_all", False)),
+            )
         if atype == ActionType.WRITE_FILE:
             return self.local_tools.write_file(
                 str(args.get("path", "")),
@@ -57,6 +64,8 @@ class ExecutionRouter:
             return self.local_tools.list_dir(str(args.get("path", ".")))
         if atype == ActionType.RUN_COMMAND:
             return self.local_tools.run_command(str(args.get("command", "")))
+        if atype == ActionType.CAPTURE_SCREEN:
+            return ActionResult(ok=True, output="Screen capture handled by perception loop.")
 
         # 2. Managed Playwright browser
         try:

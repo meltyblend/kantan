@@ -1,6 +1,7 @@
 """Configuration settings for Kantan CLI."""
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import (
@@ -33,6 +34,8 @@ class KantanConfig(BaseSettings):
         for candidate in (Path.home() / ".kantan" / ".env", Path(".env")):
             try:
                 if candidate.is_file():
+                    with candidate.open("rb"):
+                        pass
                     readable_env_files.append(candidate)
             except OSError:
                 continue
@@ -58,6 +61,13 @@ class KantanConfig(BaseSettings):
     headless_browser: bool = False
     logo_path: Path | None = None
     show_logo: bool = True
+    models_dir: Path | None = None
+    extra_model_dirs: list[Path] = Field(default_factory=list)
+    preferred_backend: Literal["auto", "ollama", "gguf"] = "auto"
+    allow_hf_search: bool = True
+    active_alias: str | None = None
+    effort: Literal["low", "medium", "high", "xhigh"] = "medium"
+    verbose: bool = False
 
     @property
     def ledger_db_path(self) -> Path:
@@ -68,3 +78,29 @@ class KantanConfig(BaseSettings):
     def temp_shots_root(self) -> Path:
         """Return the root directory for rolling ephemeral screenshots."""
         return self.data_dir / "tmp_shots"
+
+    @property
+    def resolved_models_dir(self) -> Path:
+        """Return the directory for Kantan-managed GGUF models with safe home fallback."""
+        if self.models_dir is not None:
+            return self.models_dir.expanduser()
+        try:
+            return Path.home() / ".kantan" / "models"
+        except OSError:
+            return self.data_dir / "models"
+
+    @property
+    def resolved_registry_path(self) -> Path:
+        """Return path to ~/.kantan/model_registry.json with safe fallback."""
+        try:
+            return Path.home() / ".kantan" / "model_registry.json"
+        except OSError:
+            return self.data_dir / "model_registry.json"
+
+    @property
+    def resolved_history_path(self) -> Path:
+        """Return path to ~/.kantan/history with safe fallback."""
+        try:
+            return Path.home() / ".kantan" / "history"
+        except OSError:
+            return self.data_dir / "history"

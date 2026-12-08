@@ -1,5 +1,6 @@
 """Scoped local filesystem and CLI command execution tools."""
 
+import difflib
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,67 @@ class LocalTools:
             return ActionResult(ok=True, output=text, metadata={"path": str(target)})
         except Exception as exc:
             return ActionResult(ok=False, error=f"Failed to read {path}: {exc}")
+
+    def edit_file(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        replace_all: bool = False,
+    ) -> ActionResult:
+        """Perform a surgical substring replacement in a UTF-8 text file."""
+        try:
+            target = self._resolve(path)
+            if not target.is_file():
+                return ActionResult(ok=False, error=f"File not found: {target}")
+            if not old_text:
+                return ActionResult(ok=False, error="old_text must be non-empty.")
+
+            text = target.read_text(encoding="utf-8", errors="replace")
+            count = text.count(old_text)
+            if count == 0:
+                return ActionResult(ok=False, error=f"old_text not found in {target}")
+            if count > 1 and not replace_all:
+                return ActionResult(
+                    ok=False,
+                    error=(
+                        f"old_text matched {count} places in {target}; "
+                        "provide more context or set replace_all=true"
+                    ),
+                )
+
+            if replace_all:
+                updated = text.replace(old_text, new_text)
+                replaced_count = count
+            else:
+                updated = text.replace(old_text, new_text, 1)
+                replaced_count = 1
+
+            target.write_text(updated, encoding="utf-8")
+
+            diff_lines = list(
+                difflib.unified_diff(
+                    text.splitlines(),
+                    updated.splitlines(),
+                    lineterm="",
+                )
+            )
+            hunk_lines = diff_lines[2:]
+            added = sum(1 for line in hunk_lines if line.startswith("+"))
+            removed = sum(1 for line in hunk_lines if line.startswith("-"))
+
+            return ActionResult(
+                ok=True,
+                output=f"Edited {target} (+{added}/-{removed} lines)",
+                metadata={
+                    "path": str(target),
+                    "replacements": replaced_count,
+                    "added_lines": added,
+                    "removed_lines": removed,
+                },
+            )
+        except Exception as exc:
+            return ActionResult(ok=False, error=f"Failed to edit {path}: {exc}")
 
     def write_file(self, path: str, content: str) -> ActionResult:
         """Write UTF-8 text to a file, creating parent directories if needed."""
@@ -88,6 +150,8 @@ class LocalTools:
                 cwd=self.workspace_dir,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             combined = (proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")

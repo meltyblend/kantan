@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import secrets
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 
@@ -106,6 +108,20 @@ class TerminalApprovalHandler:
             lines.append(f"[bold]Target:[/bold] {diff.target}")
             for k, v in diff.details.items():
                 lines.append(f"[bold]{k}:[/bold] {v}")
+            if diff.diff_lines:
+                lines.append("[bold]Diff Preview:[/bold]")
+                for dline in diff.diff_lines:
+                    safe_line = escape(dline)
+                    if dline.startswith("+++") or dline.startswith("---"):
+                        lines.append(f"[bold]{safe_line}[/bold]")
+                    elif dline.startswith("@@"):
+                        lines.append(f"[cyan]{safe_line}[/cyan]")
+                    elif dline.startswith("+"):
+                        lines.append(f"[green]{safe_line}[/green]")
+                    elif dline.startswith("-"):
+                        lines.append(f"[red]{safe_line}[/red]")
+                    else:
+                        lines.append(f"[dim]{safe_line}[/dim]")
         lines.append(f"[dim]Action Hash: {decision.action_hash[:12]}[/dim]")
 
         self.console.print(
@@ -132,14 +148,31 @@ class PolicyGate:
     """Deterministic 3-tier policy engine enforced outside the model."""
 
     def __init__(self, allowed_roots: list[Path]) -> None:
-        self.allowed_roots = [root.expanduser().resolve() for root in allowed_roots]
+        resolved_roots: list[Path] = []
+        for root in allowed_roots:
+            try:
+                resolved_roots.append(root.expanduser().resolve())
+            except (OSError, RuntimeError):
+                resolved_roots.append(Path(os.path.abspath(str(root))))
+        self.allowed_roots = resolved_roots
         self._issued_tokens: dict[str, str] = {}
 
+    @property
+    def workspace_dir(self) -> Path | None:
+        """Return the primary approved workspace directory, if configured."""
+        return self.allowed_roots[0] if self.allowed_roots else None
+
     def _canonicalize_path(self, raw_path: str) -> Path:
-        p = Path(raw_path).expanduser()
+        try:
+            p = Path(raw_path).expanduser()
+        except (OSError, RuntimeError):
+            p = Path(raw_path)
         if not p.is_absolute() and self.allowed_roots:
             p = self.allowed_roots[0] / p
-        return p.resolve()
+        try:
+            return p.resolve()
+        except OSError:
+            return Path(os.path.abspath(str(p)))
 
     def _is_sensitive_path(self, resolved_path: Path) -> bool:
         norm = resolved_path.as_posix().lower()
@@ -170,15 +203,58 @@ class PolicyGate:
             return False
         return secrets.compare_digest(expected_hash, action_hash)
 
-    def evaluate(self, action: ProposedAction) -> PolicyDecision:
+    def _tier2_or_session_allow(
+        self,
+        action: ProposedAction,
+        reason: str,
+        action_hash: str,
+        session_allowed_actions: set[ActionType] | None,
+        *,
+        allow_session_override: bool = True,
+    ) -> PolicyDecision:
+        """Auto-approve safe Tier 2 actions on the session allowlist; else require confirmation."""
+        if (
+            allow_session_override
+            and session_allowed_actions
+            and action.action in session_allowed_actions
+        ):
+            return PolicyDecision(
+                tier=SecurityTier.TIER_1_AUTO,
+                allowed=True,
+                reason=f"Auto-approved by session allowlist ({action.action.value}).",
+                action_hash=action_hash,
+            )
+        return PolicyDecision(
+            tier=SecurityTier.TIER_2_CONFIRM,
+            allowed=False,
+            reason=reason,
+            action_hash=action_hash,
+            diff=build_action_diff(action, reason, workspace_dir=self.workspace_dir),
+        )
+
+    def evaluate(
+        self,
+        action: ProposedAction,
+        session_allowed_actions: set[ActionType] | None = None,
+    ) -> PolicyDecision:
         """Classify a ProposedAction into Tier 1, Tier 2, or Tier 3."""
         action_hash = compute_action_hash(action)
         atype = action.action
         args = action.args
 
-        # 1. File / directory actions
+        # 0. On-demand screen capture (read-only)
+        if atype == ActionType.CAPTURE_SCREEN:
+            return PolicyDecision(
+                tier=SecurityTier.TIER_1_AUTO,
+                allowed=True,
+                reason="On-demand screen capture is read-only.",
+                action_hash=action_hash,
+            )
+
+        # 1. File / directory actions (ALL Tier 3 hard-blocks evaluated BEFORE any allowlist)
         if atype in {
             ActionType.READ_FILE,
+            ActionType.EDIT_FILE,
             ActionType.WRITE_FILE,
             ActionType.DELETE_FILE,
             ActionType.LIST_DIR,
@@ -194,39 +270,48 @@ class PolicyGate:
                 )
 
             in_workspace = self._is_within_allowed_roots(resolved)
-            if atype in {ActionType.READ_FILE, ActionType.LIST_DIR}:
-                if in_workspace:
+            if atype in {ActionType.EDIT_FILE, ActionType.WRITE_FILE, ActionType.DELETE_FILE}:
+                if not in_workspace:
                     return PolicyDecision(
-                        tier=SecurityTier.TIER_1_AUTO,
-                        allowed=True,
-                        reason="Read-only access inside approved workspace.",
+                        tier=SecurityTier.TIER_3_BLOCKED,
+                        allowed=False,
+                        reason=(
+                            f"Modification outside approved workspace ({resolved}) "
+                            "is hard-blocked (Tier 3)."
+                        ),
                         action_hash=action_hash,
                     )
-                reason = f"Read outside approved workspace ({resolved}) requires confirmation."
-                return PolicyDecision(
-                    tier=SecurityTier.TIER_2_CONFIRM,
-                    allowed=False,
-                    reason=reason,
-                    action_hash=action_hash,
-                    diff=build_action_diff(action, reason),
+                reason = (
+                    "File edit inside workspace requires user confirmation."
+                    if atype == ActionType.EDIT_FILE
+                    else "File modification inside workspace requires user confirmation."
+                )
+                return self._tier2_or_session_allow(
+                    action,
+                    reason,
+                    action_hash,
+                    session_allowed_actions,
+                    allow_session_override=True,
                 )
 
-            # WRITE_FILE / DELETE_FILE always Tier 2
-            scope_note = (
-                "File modification inside workspace"
-                if in_workspace
-                else f"OUTSIDE-WORKSPACE file modification ({resolved})"
-            )
-            reason = f"{scope_note} requires user confirmation."
-            return PolicyDecision(
-                tier=SecurityTier.TIER_2_CONFIRM,
-                allowed=False,
-                reason=reason,
-                action_hash=action_hash,
-                diff=build_action_diff(action, reason),
+            # READ_FILE / LIST_DIR
+            if in_workspace:
+                return PolicyDecision(
+                    tier=SecurityTier.TIER_1_AUTO,
+                    allowed=True,
+                    reason="Read-only access inside approved workspace.",
+                    action_hash=action_hash,
+                )
+            reason = f"Read outside approved workspace ({resolved}) requires confirmation."
+            return self._tier2_or_session_allow(
+                action,
+                reason,
+                action_hash,
+                session_allowed_actions,
+                allow_session_override=False,
             )
 
-        # 2. Shell command execution
+        # 2. Shell command execution (Tier 3 checked FIRST, never bypassed by session allowlist)
         if atype == ActionType.RUN_COMMAND:
             command = str(args.get("command", "")).strip()
             if not command or self._is_tier3_command(command):
@@ -246,15 +331,15 @@ class PolicyGate:
                     action_hash=action_hash,
                 )
             reason = "Shell command is outside the read-only allowlist."
-            return PolicyDecision(
-                tier=SecurityTier.TIER_2_CONFIRM,
-                allowed=False,
-                reason=reason,
-                action_hash=action_hash,
-                diff=build_action_diff(action, reason),
+            return self._tier2_or_session_allow(
+                action,
+                reason,
+                action_hash,
+                session_allowed_actions,
+                allow_session_override=True,
             )
 
-        # 3. Browser actions
+        # 3. Browser actions (Tier 3 checked FIRST, never bypassed by session allowlist)
         if atype == ActionType.BROWSER_NAVIGATE:
             url = str(args.get("url", "")).strip()
             lower_url = url.lower()
@@ -267,12 +352,12 @@ class PolicyGate:
                 )
             if not (lower_url.startswith("http://") or lower_url.startswith("https://")):
                 reason = f"Non-HTTP(S) URL navigation ({url!r}) requires confirmation."
-                return PolicyDecision(
-                    tier=SecurityTier.TIER_2_CONFIRM,
-                    allowed=False,
-                    reason=reason,
-                    action_hash=action_hash,
-                    diff=build_action_diff(action, reason),
+                return self._tier2_or_session_allow(
+                    action,
+                    reason,
+                    action_hash,
+                    session_allowed_actions,
+                    allow_session_override=False,
                 )
             return PolicyDecision(
                 tier=SecurityTier.TIER_1_AUTO,
@@ -294,12 +379,12 @@ class PolicyGate:
             combined = f"{selector} {action.rationale}"
             if _DESTRUCTIVE_KEYWORDS_RE.search(combined):
                 reason = "Browser click appears to trigger submission, deletion, or external send."
-                return PolicyDecision(
-                    tier=SecurityTier.TIER_2_CONFIRM,
-                    allowed=False,
-                    reason=reason,
-                    action_hash=action_hash,
-                    diff=build_action_diff(action, reason),
+                return self._tier2_or_session_allow(
+                    action,
+                    reason,
+                    action_hash,
+                    session_allowed_actions,
+                    allow_session_override=True,
                 )
             return PolicyDecision(
                 tier=SecurityTier.TIER_1_AUTO,
@@ -321,12 +406,12 @@ class PolicyGate:
             keys = tuple(str(k).strip().lower() for k in args.get("keys", []))
             if keys in _HIGH_RISK_HOTKEYS or _DESTRUCTIVE_KEYWORDS_RE.search(action.rationale):
                 reason = f"Hotkey chord {keys} has high-impact or irreversible side effects."
-                return PolicyDecision(
-                    tier=SecurityTier.TIER_2_CONFIRM,
-                    allowed=False,
-                    reason=reason,
-                    action_hash=action_hash,
-                    diff=build_action_diff(action, reason),
+                return self._tier2_or_session_allow(
+                    action,
+                    reason,
+                    action_hash,
+                    session_allowed_actions,
+                    allow_session_override=True,
                 )
             return PolicyDecision(
                 tier=SecurityTier.TIER_1_AUTO,
@@ -343,12 +428,12 @@ class PolicyGate:
         }:
             if _DESTRUCTIVE_KEYWORDS_RE.search(action.rationale):
                 reason = "OS GUI action rationale indicates irreversible submit/send/delete."
-                return PolicyDecision(
-                    tier=SecurityTier.TIER_2_CONFIRM,
-                    allowed=False,
-                    reason=reason,
-                    action_hash=action_hash,
-                    diff=build_action_diff(action, reason),
+                return self._tier2_or_session_allow(
+                    action,
+                    reason,
+                    action_hash,
+                    session_allowed_actions,
+                    allow_session_override=True,
                 )
             return PolicyDecision(
                 tier=SecurityTier.TIER_1_AUTO,

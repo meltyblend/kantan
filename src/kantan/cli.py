@@ -13,13 +13,28 @@ from rich.panel import Panel
 from rich.table import Table
 
 from kantan import __version__
+from kantan.agent.chat_session import ChatSession
 from kantan.agent.engine import AgentEngine
 from kantan.config import KantanConfig
+from kantan.inference.bestfit import (
+    parse_bestfit_repl_arg,
+    render_bestfit_usage,
+    run_bestfit,
+)
 from kantan.inference.client import OpenAICompatibleVLMClient
+from kantan.inference.loader import (
+    load_model_command,
+    rename_model_command,
+    unload_model_command,
+)
+from kantan.inference.model_registry import ModelRegistry
+from kantan.inference.models import RuntimeBackend
+from kantan.inference.runtime_mgr import RuntimeManager
 from kantan.ledger.store import TaskLedger
 from kantan.os_adapter import get_os_adapter
 from kantan.perception.capture import TempScreenshotBuffer
 from kantan.repl import KantanShell
+from kantan.status_bar import EFFORT_LEVELS, render_rich_status_bar
 from kantan.types import ExecutionMode
 
 app = typer.Typer(
@@ -27,6 +42,7 @@ app = typer.Typer(
     help="Local-first Computer-Use Agent thin CLI.",
 )
 console = Console()
+_runtime_manager = RuntimeManager()
 
 
 def _ensure_utf8_stdio() -> None:
@@ -48,6 +64,7 @@ def _build_config(
     headless: bool | None = None,
     logo_path: Path | None = None,
     no_logo: bool = False,
+    effort: str | None = None,
 ) -> KantanConfig:
     cfg = KantanConfig()
     if base_url is not None:
@@ -66,6 +83,12 @@ def _build_config(
         cfg.logo_path = logo_path
     if no_logo:
         cfg.show_logo = False
+    if effort is not None:
+        norm = effort.strip().lower()
+        if norm not in EFFORT_LEVELS:
+            opts = ", ".join(EFFORT_LEVELS)
+            raise typer.BadParameter(f"Invalid effort '{effort}'. Choose: {opts}")
+        cfg.effort = norm  # type: ignore[assignment]
     return cfg
 
 
@@ -243,6 +266,67 @@ def _run_clean(cfg: KantanConfig) -> None:
     console.print(f"Removed {removed} stale temporary screenshot directory(ies).")
 
 
+def _build_registry(cfg: KantanConfig) -> ModelRegistry:
+    return ModelRegistry(cfg.resolved_registry_path)
+
+
+def _sync_active_alias(cfg: KantanConfig, registry: ModelRegistry) -> None:
+    """Populate cfg.active_alias if the configured model matches a named model in the registry."""
+    if cfg.active_alias:
+        return
+    try:
+        matched = registry.find_by_artifact(ollama_tag=cfg.model)
+        if matched is None:
+            default_entry = registry.get_default()
+            if default_entry is not None and (
+                default_entry.ollama_tag == cfg.model or default_entry.model_id == cfg.model
+            ):
+                matched = default_entry
+        if matched is not None:
+            cfg.active_alias = matched.name
+    except Exception:
+        pass
+
+
+def _run_bestfit_repl(cfg: KantanConfig, arg: str, registry: ModelRegistry | None = None) -> None:
+    reg = registry or _build_registry(cfg)
+    mode_name, query = parse_bestfit_repl_arg(arg)
+    if mode_name == "usage_error":
+        console.print(f"[yellow]{query}[/yellow]")
+        return
+    if mode_name == "help":
+        render_bestfit_usage(console)
+        return
+    if mode_name == "hardware":
+        run_bestfit(
+            cfg,
+            hardware_only=True,
+            console=console,
+            runtime_manager=_runtime_manager,
+            registry=reg,
+        )
+        return
+    if mode_name == "local":
+        run_bestfit(
+            cfg,
+            local_only=True,
+            console=console,
+            runtime_manager=_runtime_manager,
+            registry=reg,
+        )
+        return
+    if mode_name == "search":
+        run_bestfit(
+            cfg,
+            search_query=query,
+            console=console,
+            runtime_manager=_runtime_manager,
+            registry=reg,
+        )
+        return
+    run_bestfit(cfg, console=console, runtime_manager=_runtime_manager, registry=reg)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         console.print(f"kantan {__version__}")
@@ -263,6 +347,10 @@ def main(
     mode: Annotated[
         ExecutionMode, typer.Option("--mode", help="Execution mode: auto, desktop, or browser.")
     ] = ExecutionMode.AUTO,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", help="Reasoning effort: low, medium, high, or xhigh."),
+    ] = None,
     max_steps: Annotated[
         int | None, typer.Option("--max-steps", min=1, help="Maximum steps per run.")
     ] = None,
@@ -302,13 +390,75 @@ def main(
         headless=headless,
         logo_path=logo,
         no_logo=no_logo,
+        effort=effort,
     )
+    registry = _build_registry(cfg)
+    _sync_active_alias(cfg, registry)
+    chat_session = ChatSession(config=cfg, console=console)
+
+    def _chat_turn(
+        c: KantanConfig,
+        user_text: str,
+        attach_screen: bool,
+        run_mode: ExecutionMode,
+        is_dry_run: bool,
+        is_verbose: bool,
+    ) -> None:
+        chat_session.send_message(
+            user_text,
+            attach_screen=attach_screen,
+            mode=run_mode,
+            dry_run=is_dry_run,
+            verbose=is_verbose,
+        )
+
+    def _load_cmd(c: KantanConfig, arg: str) -> None:
+        load_model_command(
+            c,
+            arg,
+            registry=registry,
+            runtime_manager=_runtime_manager,
+            console=console,
+        )
+
+    def _unload_cmd(c: KantanConfig) -> None:
+        unload_model_command(c, _runtime_manager, console)
+
+    def _rename_cmd(c: KantanConfig, old_name: str, new_name: str) -> None:
+        rename_model_command(
+            old_name,
+            new_name,
+            registry=registry,
+            config=c,
+            console=console,
+        )
+
+    def _model_names() -> list[tuple[str, str]]:
+        return [
+            (m.name, f"{m.display_name} ({m.backend} · {m.quantization or 'default'})")
+            for m in registry.list_models()
+        ]
+
+    def _cleanup() -> None:
+        chat_session.close()
+        _runtime_manager.stop_managed_server()
+
     shell = KantanShell(
         config=cfg,
         run_task_fn=_execute_task,
         doctor_fn=_run_doctor,
         history_fn=_show_history,
         clean_fn=_run_clean,
+        bestfit_fn=lambda c, arg: _run_bestfit_repl(c, arg, registry=registry),
+        cleanup_fn=_cleanup,
+        chat_fn=_chat_turn,
+        load_fn=_load_cmd,
+        unload_fn=_unload_cmd,
+        rename_fn=_rename_cmd,
+        new_chat_fn=chat_session.reset,
+        compact_fn=chat_session.compact,
+        context_stats_fn=chat_session.context_stats,
+        model_names_fn=_model_names,
         mode=mode,
         dry_run=dry_run,
         console=console,
@@ -330,6 +480,10 @@ def run(
     mode: Annotated[
         ExecutionMode, typer.Option("--mode", help="Execution mode: auto, desktop, or browser.")
     ] = ExecutionMode.AUTO,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", help="Reasoning effort: low, medium, high, or xhigh."),
+    ] = None,
     max_steps: Annotated[
         int | None, typer.Option("--max-steps", min=1, help="Maximum steps per run.")
     ] = None,
@@ -360,7 +514,9 @@ def doctor(
 ) -> None:
     """Check local runtime, monitors, capture health, Playwright, and VLM server status."""
     cfg = _build_config(base_url=base_url)
+    _sync_active_alias(cfg, _build_registry(cfg))
     _run_doctor(cfg)
+    render_rich_status_bar(console, cfg, ExecutionMode.AUTO)
 
 
 @app.command()
@@ -377,3 +533,101 @@ def clean() -> None:
     """Sweep leftover temporary screenshot directories."""
     cfg = _build_config()
     _run_clean(cfg)
+
+
+@app.command()
+def bestfit(
+    query_parts: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Optional mode ('hardware', 'local', 'search <name>') or model search query."
+        ),
+    ] = None,
+    search: Annotated[
+        str | None,
+        typer.Option("--search", "-s", help="Search curated & Hugging Face models by name."),
+    ] = None,
+    local: Annotated[
+        bool,
+        typer.Option("--local", "-l", help="List only models already installed on this machine."),
+    ] = False,
+    hardware: Annotated[
+        bool,
+        typer.Option("--hardware", help="Show detected hardware and local runtimes only."),
+    ] = False,
+    backend: Annotated[
+        RuntimeBackend,
+        typer.Option("--backend", "-b", help="Preferred backend: auto, ollama, or gguf."),
+    ] = RuntimeBackend.AUTO,
+    show_all: Annotated[
+        bool,
+        typer.Option("--show-all", "-a", help="Include models that exceed current VRAM/RAM."),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip download confirmation prompt."),
+    ] = False,
+) -> None:
+    """Detect hardware and pick, search, or download the best local VLM for this machine."""
+    _ensure_utf8_stdio()
+    cfg = _build_config()
+
+    resolved_search = search
+    resolved_local = local
+    resolved_hardware = hardware
+
+    if query_parts:
+        raw_arg = " ".join(query_parts).strip()
+        mode_name, parsed_query = parse_bestfit_repl_arg(raw_arg)
+        if mode_name == "usage_error":
+            console.print(f"[yellow]{parsed_query}[/yellow]")
+            raise typer.Exit(code=2)
+        if mode_name == "help":
+            render_bestfit_usage(console)
+            return
+        if mode_name == "hardware":
+            resolved_hardware = True
+        elif mode_name == "local":
+            resolved_local = True
+        elif mode_name == "search":
+            resolved_search = parsed_query
+
+    run_bestfit(
+        cfg,
+        search_query=resolved_search,
+        local_only=resolved_local,
+        hardware_only=resolved_hardware,
+        backend=backend,
+        show_all=show_all,
+        assume_yes=yes,
+        console=console,
+        runtime_manager=_runtime_manager,
+        registry=_build_registry(cfg),
+    )
+
+
+@app.command()
+def load(
+    name: Annotated[
+        str | None,
+        typer.Argument(help="Named model alias to load (omit to list saved models)."),
+    ] = None,
+    default: Annotated[
+        bool,
+        typer.Option("--default", help="Also set this model as your default."),
+    ] = False,
+) -> None:
+    """Load a named local model onto GPU (or list all named models)."""
+    _ensure_utf8_stdio()
+    cfg = _build_config()
+    registry = _build_registry(cfg)
+    _sync_active_alias(cfg, registry)
+    arg = "" if not name else (f"{name} --default" if default else name)
+    load_model_command(
+        cfg,
+        arg,
+        registry=registry,
+        runtime_manager=_runtime_manager,
+        console=console,
+    )
+    render_rich_status_bar(console, cfg, ExecutionMode.AUTO)

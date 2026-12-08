@@ -11,10 +11,12 @@ class ActionType(str, Enum):
 
     # Local structured tools
     READ_FILE = "READ_FILE"
+    EDIT_FILE = "EDIT_FILE"
     WRITE_FILE = "WRITE_FILE"
     DELETE_FILE = "DELETE_FILE"
     LIST_DIR = "LIST_DIR"
     RUN_COMMAND = "RUN_COMMAND"
+    CAPTURE_SCREEN = "CAPTURE_SCREEN"
 
     # Browser (Playwright Managed)
     BROWSER_NAVIGATE = "BROWSER_NAVIGATE"
@@ -51,6 +53,7 @@ class ApprovalChoice(str, Enum):
     """User decision for Tier 2 confirmation prompts."""
 
     APPROVE = "APPROVE"
+    ALWAYS = "ALWAYS"
     SKIP = "SKIP"
     STOP = "STOP"
 

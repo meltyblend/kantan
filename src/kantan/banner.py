@@ -17,7 +17,7 @@ DEFAULT_LOGO = "\n".join(
     ]
 )
 
-_MIN_INFO_WIDTH = 46
+_MIN_INFO_WIDTH = 41
 _SIDE_GAP = 3
 _PANEL_CHROME = 6
 
@@ -109,7 +109,7 @@ def render_banner(
     """Render startup banner adaptively (side-by-side or stacked) for any logo size."""
     info_markup = "\n".join(info_lines)
     if not logo:
-        console.print(Panel(info_markup, title=title, border_style="cyan"))
+        console.print(Panel(info_markup, title=title, border_style="cyan", expand=False))
         return
 
     logo_w, _ = measure_logo(logo)
@@ -121,7 +121,7 @@ def render_banner(
         grid.add_column(no_wrap=True, vertical="middle")
         grid.add_column(vertical="middle")
         grid.add_row(logo_text, Text.from_markup(info_markup))
-        console.print(Panel(grid, title=title, border_style="cyan"))
+        console.print(Panel(grid, title=title, border_style="cyan", expand=False))
     else:
         console.print(logo_text)
-        console.print(Panel(info_markup, title=title, border_style="cyan"))
+        console.print(Panel(info_markup, title=title, border_style="cyan", expand=False))
